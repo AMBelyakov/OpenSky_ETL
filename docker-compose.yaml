@@ -320,6 +320,26 @@ services:
     networks:
       - artemw9_net
 
+  # Веб-интерфейс к брокеру: сам порт 9092 говорит бинарным протоколом Kafka
+  # и в браузере не открывается. Нужен только для наблюдения, пайплайн от него
+  # не зависит.
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: artemw9-kafka-ui
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: artemw9
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: artemw9-kafka:9092
+      DYNAMIC_CONFIG_ENABLED: "true"
+      # Интерфейс демонстрационный, наружу не смотрит — вход без пароля.
+      AUTH_TYPE: DISABLED
+    ports:
+      - "8090:8080"
+    networks:
+      - artemw9_net
+
   states-producer:
     build:
       context: ./producer_dockerfile
