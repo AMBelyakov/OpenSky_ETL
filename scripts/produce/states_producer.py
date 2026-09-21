@@ -23,6 +23,13 @@ sys.path.append("/opt/scripts")
 
 from extract.opensky import BBOX, fetch_snapshot, make_session
 
+
+def get_bbox() -> dict:
+    """Зона из окружения; BBOX модуля — запасной вариант."""
+    raw = os.getenv("OPENSKY_BBOX")
+    return json.loads(raw) if raw else BBOX
+
+
 TOPIC = os.getenv("KAFKA_TOPIC", "flight.states.raw")
 BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "artemw9-kafka:9092")
 INTERVAL_SEC = int(os.getenv("PRODUCER_INTERVAL_SEC", "20"))
@@ -100,6 +107,7 @@ def main():
 
     producer = build_producer()
     session = make_session()
+    bbox = get_bbox()
 
     credits_used = 0
     credits_day = datetime.now(UTC).date()
@@ -108,6 +116,7 @@ def main():
         f"Продюсер запущен: топик {TOPIC}, брокер {BOOTSTRAP}, "
         f"шаг {INTERVAL_SEC} с, бюджет {DAILY_CREDITS} кредитов в сутки."
     )
+    print(f"Зона наблюдения: {bbox}")
 
     while running:
         today = datetime.now(UTC).date()
@@ -122,7 +131,7 @@ def main():
             continue
 
         try:
-            snapshot_ts, rows = fetch_snapshot(session, BBOX)
+            snapshot_ts, rows = fetch_snapshot(session, bbox)
             credits_used += 1
         except requests.HTTPError as error:
             status = error.response.status_code if error.response is not None else None

@@ -19,6 +19,9 @@ x-airflow-common: &airflow-common
     AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: 5
     AIRFLOW__CORE__DAGBAG_IMPORT_TIMEOUT: 180
     AIRFLOW__CELERY__WORKER_CONCURRENCY: 4
+    # Та же зона, что у продюсера: справочник станций обязан описывать
+    # тот же кусок неба, что и борта.
+    OPENSKY_BBOX: ${OPENSKY_BBOX}
   volumes:
     - flight_data:/opt/synthetic_data
     - ./dags:/opt/airflow/dags
@@ -161,13 +164,11 @@ services:
           # неравномерно. Замер 2026-08-09 — Москва (24 кв.°): 8 бортов, её же
           # расширение до 60 кв.°: те же 8; эта зона (21 кв.°): ~258 бортов.
           # Площадь <= 25 кв.° держит тариф в 1 кредит за запрос.
-          airflow variables set OPENSKY_BBOX '{"lamin": 50.0, "lomin": 4.0, "lamax": 53.0, "lomax": 11.0}'
 
           # Окно подобрано под время пересечения зоны: борт на крейсере проходит
           # её примерно за полчаса, так что 1800 с ловят трек целиком, а не
           # фрагмент. 1800/20 = 90 запросов, то есть 90 кредитов из 400 в сутки.
           airflow variables set OPENSKY_WINDOW_SEC "1800"
-          airflow variables set OPENSKY_INTERVAL_SEC "20"
 
           echo "Airflow init завершён."
 
@@ -351,6 +352,7 @@ services:
     environment:
       KAFKA_BOOTSTRAP: artemw9-kafka:9092
       KAFKA_TOPIC: flight.states.raw
+      OPENSKY_BBOX: ${OPENSKY_BBOX}
       PRODUCER_INTERVAL_SEC: ${PRODUCER_INTERVAL_SEC:-20}
       OPENSKY_DAILY_CREDITS: ${OPENSKY_DAILY_CREDITS:-400}
     volumes:

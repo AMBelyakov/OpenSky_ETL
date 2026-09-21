@@ -40,13 +40,12 @@ dag = DAG(
 
 def get_bbox():
     """
-    Зона наблюдения из Variable, с падением на дефолт из opensky.py.
+    Зона наблюдения из окружения, с падением на дефолт из opensky.py.
 
-    Вынесена в Variable, потому что плотность бортов у OpenSky определяется
-    покрытием волонтёрских приёмников и меняется от региона к региону на
-    порядки.
+    Живёт в .env, а не в Airflow Variable: ту же зону обязан видеть продюсер
+    снапшотов, а он работает отдельным сервисом и до Variables не дотягивается.
     """
-    raw = Variable.get("OPENSKY_BBOX", default_var=None)
+    raw = os.environ.get("OPENSKY_BBOX")
     return json.loads(raw) if raw else BBOX
 
 
