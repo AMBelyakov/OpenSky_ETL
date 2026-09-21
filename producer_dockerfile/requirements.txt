@@ -1,0 +1,6 @@
+# Клиент Kafka. confluent-kafka поверх librdkafka — то, что используют
+# в проде; колёса уже содержат нативную библиотеку, собирать нечего.
+confluent-kafka==2.6.1
+
+# Переиспользуем HTTP-слой из scripts/extract/opensky.py
+requests
