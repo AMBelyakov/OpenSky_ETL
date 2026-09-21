@@ -1,8 +1,9 @@
+from __future__ import annotations
+
 import csv
 import os
 import time
 
-import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -129,6 +130,11 @@ def poll_states(
     Raises:
         RuntimeError Если за всё окно не удалось собрать ни одной точки.
     """
+    # pandas импортируется здесь, а не в шапке: продюсер Kafka переиспользует
+    # fetch_snapshot из этого модуля, и тянуть датафреймы в его образ ради
+    # функции, которой он не пользуется, незачем.
+    import pandas as pd
+
     os.makedirs(output_dir, exist_ok=True)
     output_file = os.path.join(output_dir, "states.csv")
 
