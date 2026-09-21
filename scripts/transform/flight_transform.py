@@ -3,10 +3,19 @@
 
 import argparse
 import os
+import time
 
 import psycopg2
 import pyspark.sql.functions as F
 from pyspark.sql import SparkSession
+from pyspark.sql.types import (
+    BooleanType,
+    DoubleType,
+    LongType,
+    StringType,
+    StructField,
+    StructType,
+)
 from pyspark.sql.window import Window
 
 JARS_DIR = os.environ.get("SPARK_JARS_DIR", "/opt/spark/jars")
@@ -16,7 +25,39 @@ jar_files = [
     f"{JARS_DIR}/clickhouse-jdbc-0.9.7-all.jar",
     f"{JARS_DIR}/hadoop-aws-3.3.4.jar",
     f"{JARS_DIR}/aws-java-sdk-bundle-1.12.262.jar",
+    # Коннектор Kafka и его транзитивные зависимости. Версии обязаны
+    # совпадать со Spark 3.5.4 на Scala 2.12, иначе падает на NoSuchMethod.
+    f"{JARS_DIR}/spark-sql-kafka-0-10_2.12-3.5.4.jar",
+    f"{JARS_DIR}/spark-token-provider-kafka-0-10_2.12-3.5.4.jar",
+    f"{JARS_DIR}/kafka-clients-3.4.1.jar",
+    f"{JARS_DIR}/commons-pool2-2.11.1.jar",
 ]
+
+# Схема сообщения топика. Объявлена явно, а не выведена: Kafka отдаёт байты,
+# и схема-на-чтение здесь играет роль контракта с продюсером. Разойдётся
+# формат — узнаем на входе, а не по пустым колонкам в витрине.
+STATE_SCHEMA = StructType(
+    [
+        StructField("snapshot_ts", LongType()),
+        StructField("icao24", StringType()),
+        StructField("callsign", StringType()),
+        StructField("origin_country", StringType()),
+        StructField("time_position", LongType()),
+        StructField("last_contact", LongType()),
+        StructField("longitude", DoubleType()),
+        StructField("latitude", DoubleType()),
+        StructField("baro_altitude", DoubleType()),
+        StructField("on_ground", BooleanType()),
+        StructField("velocity", DoubleType()),
+        StructField("true_track", DoubleType()),
+        StructField("vertical_rate", DoubleType()),
+        StructField("geo_altitude", DoubleType()),
+        StructField("squawk", StringType()),
+        StructField("spi", BooleanType()),
+        StructField("position_source", LongType()),
+        StructField("category", LongType()),
+    ]
+)
 
 # --- Константы WGS-84 и стандартной атмосферы (ISA) ---
 WGS84_A = 6378137.0  # большая полуось эллипсоида, м
@@ -36,6 +77,11 @@ VERTICAL_RATE_THRESHOLD = 2.5
 parser = argparse.ArgumentParser()
 parser.add_argument("--date", required=True)
 parser.add_argument("--data-dir", default="/opt/synthetic_data")
+parser.add_argument("--kafka-bootstrap", default="artemw9-kafka:9092")
+parser.add_argument("--kafka-topic", default="flight.states.raw")
+# Сколько секунд назад от текущего момента читать топик. Заменяет окно опроса
+# прежнего extract_states: точки уже лежат в Kafka, выбираем нужный хвост.
+parser.add_argument("--window-sec", type=int, default=1800)
 args = parser.parse_args()
 
 ds = args.date
@@ -53,8 +99,42 @@ spark = (
     .getOrCreate()
 )
 
-states = spark.read.parquet(f"{path_gen}/states.parquet")
 stations = spark.read.parquet(f"{path_gen}/stations.parquet")
+
+# --- Чтение снапшотов из Kafka ---
+
+# Батчевое чтение с явной границей, а не стриминг: SCD2-слияние и размерная
+# модель работают над снимком состояния, натягивать на них поток неудобно.
+# Обе границы окна — фиксированные метки времени, посчитанные один раз.
+# С endingOffsets=latest Spark разрешал бы верхнюю границу заново на каждое
+# действие, и пока идёт трансформация, продюсер дописывал бы новые снапшоты:
+# Source DQ проверял бы один набор, а в витрину уезжал бы другой.
+window_end_ms = int(time.time() * 1000)
+window_start_ms = window_end_ms - args.window_sec * 1000
+
+kafka_raw = (
+    spark.read.format("kafka")
+    .option("kafka.bootstrap.servers", args.kafka_bootstrap)
+    .option("subscribe", args.kafka_topic)
+    .option("startingTimestamp", window_start_ms)
+    .option("endingTimestamp", window_end_ms)
+    .load()
+)
+
+states = kafka_raw.select(
+    F.from_json(F.col("value").cast("string"), STATE_SCHEMA).alias("state")
+).select("state.*")
+
+# Кешируем: дальше датафрейм читают и DQ, и трансформация, а каждое обращение
+# к источнику Kafka — это заново поднятый консьюмер.
+states.cache()
+states_count = states.count()
+if states_count == 0:
+    raise RuntimeError(
+        f"В топике {args.kafka_topic} нет сообщений за последние "
+        f"{args.window_sec} с — проверь, запущен ли states-producer."
+    )
+print(f"Из Kafka прочитано {states_count} точек за окно {args.window_sec} с.")
 
 
 # --- БЛОК 1: SOURCE DQ (входной контроль сырых данных, fail fast) ---

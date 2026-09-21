@@ -14,7 +14,7 @@ from airflow.utils.dates import days_ago
 
 sys.path.append("/opt/airflow/scripts")
 
-from extract.opensky import BBOX, poll_states
+from extract.opensky import BBOX
 from extract.stations import generate_stations
 
 DATA_DIR = "/opt/synthetic_data/"
@@ -57,25 +57,12 @@ def extract_stations():
     return generate_stations(output_dir=DATA_DIR, bbox=get_bbox())
 
 
-def extract_states():
-    """
-    Собирает треки бортов серией снапшотов OpenSky.
-    """
-    window_sec = int(Variable.get("OPENSKY_WINDOW_SEC", default_var=1800))
-    interval_sec = int(Variable.get("OPENSKY_INTERVAL_SEC", default_var=20))
-
-    return poll_states(
-        output_dir=DATA_DIR,
-        bbox=get_bbox(),
-        window_sec=window_sec,
-        interval_sec=interval_sec,
-    )
-
-
 def convert_to_parquet(**context):
     ds = context["ds"]
 
-    files = ["states", "stations"]
+    # states больше не проходит через CSV: снапшоты забираются из Kafka
+    # прямо в Spark. Через файл едет только справочник станций.
+    files = ["stations"]
     output_dir = os.path.join(DATA_DIR, f"parquet/date={ds}/")
     os.makedirs(output_dir, exist_ok=True)
 
@@ -136,13 +123,6 @@ stations_task = PythonOperator(
     dag=dag,
 )
 
-states_task = PythonOperator(
-    task_id="extract_states",
-    python_callable=extract_states,
-    execution_timeout=timedelta(minutes=60),
-    dag=dag,
-)
-
 convert_task = PythonOperator(
     task_id="convert_to_parquet",
     python_callable=convert_to_parquet,
@@ -158,8 +138,24 @@ transform_task = SparkSubmitOperator(
         "spark.executor.memory": "2g",
         "spark.driver.memory": "1g",
     },
-    jars="/opt/spark/jars/postgresql-42.7.5.jar,/opt/spark/jars/clickhouse-jdbc-0.9.7-all.jar",
-    application_args=["--date", "{{ ds }}"],
+    jars=",".join(
+        f"/opt/spark/jars/{name}"
+        for name in (
+            "postgresql-42.7.5.jar",
+            "clickhouse-jdbc-0.9.7-all.jar",
+            "spark-sql-kafka-0-10_2.12-3.5.4.jar",
+            "spark-token-provider-kafka-0-10_2.12-3.5.4.jar",
+            "kafka-clients-3.4.1.jar",
+            "commons-pool2-2.11.1.jar",
+        )
+    ),
+    application_args=[
+        "--date",
+        "{{ ds }}",
+        # Тот же смысл, что у прежнего окна опроса: какой хвост топика брать.
+        "--window-sec",
+        "{{ var.value.get('OPENSKY_WINDOW_SEC', 1800) }}",
+    ],
     dag=dag,
 )
 
@@ -196,7 +192,7 @@ send_failure_telegram = TelegramOperator(
 )
 
 (
-    [stations_task, states_task]
+    stations_task
     >> convert_task
     >> transform_task
     >> s3_upload_task
