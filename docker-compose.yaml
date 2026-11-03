@@ -165,11 +165,6 @@ services:
           # расширение до 60 кв.°: те же 8; эта зона (21 кв.°): ~258 бортов.
           # Площадь <= 25 кв.° держит тариф в 1 кредит за запрос.
 
-          # Окно подобрано под время пересечения зоны: борт на крейсере проходит
-          # её примерно за полчаса, так что 1800 с ловят трек целиком, а не
-          # фрагмент. 1800/20 = 90 запросов, то есть 90 кредитов из 400 в сутки.
-          airflow variables set OPENSKY_WINDOW_SEC "1800"
-
           echo "Airflow init завершён."
 
 
@@ -307,14 +302,18 @@ services:
       kafka:
         condition: service_healthy
     # Партиций три, ключ — icao24: точки одного борта попадают в одну
-    # партицию, а Kafka держит порядок внутри партиции. Ретеншн трое суток —
+    # партицию, а Kafka держит порядок внутри партиции. Ретеншн семь суток —
     # окно, в котором можно переиграть обработку.
     entrypoint: >
       /bin/sh -c "
+      set -e;
       /opt/kafka/bin/kafka-topics.sh --bootstrap-server artemw9-kafka:9092
       --create --if-not-exists --topic flight.states.raw
       --partitions 3 --replication-factor 1
-      --config retention.ms=259200000;
+      --config retention.ms=604800000;
+      /opt/kafka/bin/kafka-configs.sh --bootstrap-server artemw9-kafka:9092
+      --entity-type topics --entity-name flight.states.raw
+      --alter --add-config retention.ms=604800000;
       /opt/kafka/bin/kafka-topics.sh --bootstrap-server artemw9-kafka:9092 --describe --topic flight.states.raw;
       exit 0;
       "
@@ -353,7 +352,7 @@ services:
       KAFKA_BOOTSTRAP: artemw9-kafka:9092
       KAFKA_TOPIC: flight.states.raw
       OPENSKY_BBOX: ${OPENSKY_BBOX}
-      PRODUCER_INTERVAL_SEC: ${PRODUCER_INTERVAL_SEC:-20}
+      PRODUCER_INTERVAL_SEC: ${PRODUCER_INTERVAL_SEC:-216}
       OPENSKY_DAILY_CREDITS: ${OPENSKY_DAILY_CREDITS:-400}
     volumes:
       - ./scripts:/opt/scripts

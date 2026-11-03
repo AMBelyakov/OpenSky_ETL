@@ -32,12 +32,11 @@ def get_bbox() -> dict:
 
 TOPIC = os.getenv("KAFKA_TOPIC", "flight.states.raw")
 BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "artemw9-kafka:9092")
-INTERVAL_SEC = int(os.getenv("PRODUCER_INTERVAL_SEC", "20"))
-
 # Анонимный клиент OpenSky получает 400 кредитов в сутки, наш bbox стоит
-# 1 кредит за запрос. Без счётчика непрерывный опрос с шагом 20 с сжёг бы
-# суточный лимит за полтора часа.
+# 1 кредит за запрос. Интервал по умолчанию растягивает бюджет на сутки.
 DAILY_CREDITS = int(os.getenv("OPENSKY_DAILY_CREDITS", "400"))
+DEFAULT_INTERVAL_SEC = 86400 // DAILY_CREDITS
+INTERVAL_SEC = int(os.getenv("PRODUCER_INTERVAL_SEC", str(DEFAULT_INTERVAL_SEC)))
 
 running = True
 
@@ -111,6 +110,7 @@ def main():
 
     credits_used = 0
     credits_day = datetime.now(UTC).date()
+    last_snapshot_ts = None
 
     print(
         f"Продюсер запущен: топик {TOPIC}, брокер {BOOTSTRAP}, "
@@ -149,8 +149,17 @@ def main():
             time.sleep(INTERVAL_SEC)
             continue
 
+        # OpenSky может вернуть тот же срез повторно. Не отправляем его в Kafka:
+        # Kafka не знает, что snapshot_ts находится внутри JSON, поэтому её
+        # idempotence не может сама удалить такой логический дубль.
+        if last_snapshot_ts is not None and snapshot_ts <= last_snapshot_ts:
+            print(f"Повторный снапшот {snapshot_ts} пропущен.")
+            time.sleep(INTERVAL_SEC)
+            continue
+
         try:
             published = publish(producer, rows)
+            last_snapshot_ts = snapshot_ts
         except KafkaException as error:
             print(f"Kafka недоступна ({error}), снапшот потерян.", file=sys.stderr)
             time.sleep(INTERVAL_SEC)
