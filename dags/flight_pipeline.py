@@ -151,9 +151,11 @@ transform_task = SparkSubmitOperator(
     application_args=[
         "--date",
         "{{ ds }}",
-        # Тот же смысл, что у прежнего окна опроса: какой хвост топика брать.
-        "--window-sec",
-        "{{ var.value.get('OPENSKY_WINDOW_SEC', 1800) }}",
+        # Читаем весь интервал этого прогона, а не хвост от текущих часов.
+        "--interval-start-ms",
+        "{{ data_interval_start.int_timestamp * 1000 }}",
+        "--interval-end-ms",
+        "{{ data_interval_end.int_timestamp * 1000 }}",
     ],
     dag=dag,
 )

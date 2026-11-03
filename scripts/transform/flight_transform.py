@@ -3,7 +3,6 @@
 
 import argparse
 import os
-import time
 
 import psycopg2
 import pyspark.sql.functions as F
@@ -79,10 +78,12 @@ parser.add_argument("--date", required=True)
 parser.add_argument("--data-dir", default="/opt/synthetic_data")
 parser.add_argument("--kafka-bootstrap", default="artemw9-kafka:9092")
 parser.add_argument("--kafka-topic", default="flight.states.raw")
-# Сколько секунд назад от текущего момента читать топик. Заменяет окно опроса
-# прежнего extract_states: точки уже лежат в Kafka, выбираем нужный хвост.
-parser.add_argument("--window-sec", type=int, default=1800)
+parser.add_argument("--interval-start-ms", type=int, required=True)
+parser.add_argument("--interval-end-ms", type=int, required=True)
 args = parser.parse_args()
+
+if args.interval_start_ms >= args.interval_end_ms:
+    parser.error("Интервал должен быть непустым")
 
 ds = args.date
 data_dir = args.data_dir
@@ -105,19 +106,17 @@ stations = spark.read.parquet(f"{path_gen}/stations.parquet")
 
 # Батчевое чтение с явной границей, а не стриминг: SCD2-слияние и размерная
 # модель работают над снимком состояния, натягивать на них поток неудобно.
-# Обе границы окна — фиксированные метки времени, посчитанные один раз.
+# Обе границы закреплены за прогоном Airflow. Повтор в другой день
+# прочитает тот же суточный интервал, а не данные от часов машины.
 # С endingOffsets=latest Spark разрешал бы верхнюю границу заново на каждое
 # действие, и пока идёт трансформация, продюсер дописывал бы новые снапшоты:
 # Source DQ проверял бы один набор, а в витрину уезжал бы другой.
-window_end_ms = int(time.time() * 1000)
-window_start_ms = window_end_ms - args.window_sec * 1000
-
 kafka_raw = (
     spark.read.format("kafka")
     .option("kafka.bootstrap.servers", args.kafka_bootstrap)
     .option("subscribe", args.kafka_topic)
-    .option("startingTimestamp", window_start_ms)
-    .option("endingTimestamp", window_end_ms)
+    .option("startingTimestamp", args.interval_start_ms)
+    .option("endingTimestamp", args.interval_end_ms)
     .load()
 )
 
@@ -131,10 +130,14 @@ states.cache()
 states_count = states.count()
 if states_count == 0:
     raise RuntimeError(
-        f"В топике {args.kafka_topic} нет сообщений за последние "
-        f"{args.window_sec} с — проверь, запущен ли states-producer."
+        f"В топике {args.kafka_topic} нет сообщений за интервал "
+        f"{args.interval_start_ms}–{args.interval_end_ms} мс. Проверь, были ли данные "
+        "в это время и не истёк ли срок их хранения."
     )
-print(f"Из Kafka прочитано {states_count} точек за окно {args.window_sec} с.")
+print(
+    f"Из Kafka прочитано {states_count} точек за интервал "
+    f"{args.interval_start_ms}–{args.interval_end_ms} мс."
+)
 
 
 # --- БЛОК 1: SOURCE DQ (входной контроль сырых данных, fail fast) ---
