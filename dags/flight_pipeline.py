@@ -5,7 +5,6 @@ from datetime import timedelta
 
 import pandas as pd
 from airflow import DAG
-from airflow.models import Variable
 from airflow.operators.python import PythonOperator
 from airflow.providers.amazon.aws.hooks.s3 import S3Hook
 from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
@@ -40,10 +39,10 @@ dag = DAG(
 
 def get_bbox():
     """
-    Зона наблюдения из окружения, с падением на дефолт из opensky.py.
+    Возвращает зону наблюдения из окружения или BBOX по умолчанию.
 
-    Живёт в .env, а не в Airflow Variable: ту же зону обязан видеть продюсер
-    снапшотов, а он работает отдельным сервисом и до Variables не дотягивается.
+    Returns:
+        dict: Границы области наблюдения в градусах.
     """
     raw = os.environ.get("OPENSKY_BBOX")
     return json.loads(raw) if raw else BBOX
@@ -51,16 +50,22 @@ def get_bbox():
 
 def extract_stations():
     """
-    Станции фильтруем той же зоной, что и борта.
+    Скачивает справочник аэропортов в зоне наблюдения и сохраняет stations.csv.
+
+    Returns:
+        pd.DataFrame: Отфильтрованный справочник аэропортов.
     """
     return generate_stations(output_dir=DATA_DIR, bbox=get_bbox())
 
 
 def convert_to_parquet(**context):
+    """Переводит stations.csv в Parquet для даты прогона.
+
+    Args:
+        **context: Контекст Airflow; ds — дата прогона для пути к файлам.
+    """
     ds = context["ds"]
 
-    # states больше не проходит через CSV: снапшоты забираются из Kafka
-    # прямо в Spark. Через файл едет только справочник станций.
     files = ["stations"]
     output_dir = os.path.join(DATA_DIR, f"parquet/date={ds}/")
     os.makedirs(output_dir, exist_ok=True)
@@ -74,6 +79,11 @@ def convert_to_parquet(**context):
 
 
 def upload_to_s3(**context):
+    """Загружает готовые Parquet-файлы точек полёта в MinIO.
+
+    Args:
+        **context: Контекст Airflow; ds — дата прогона для путей и ключей S3.
+    """
     ds = context["ds"]
     local_parquet_dir = os.path.join(DATA_DIR, f"curated/date={ds}/flight_points")
     s3_prefix = f"flight_points/date={ds}"
@@ -88,7 +98,7 @@ def upload_to_s3(**context):
     files_uploaded = 0
     for root, _, files in os.walk(local_parquet_dir):
         for file_name in files:
-            # Служебные файлы Spark (_SUCCESS, контрольные суммы) в S3 не нужны.
+
             if file_name.startswith("_") or file_name.endswith(".crc"):
                 continue
 
@@ -151,7 +161,6 @@ transform_task = SparkSubmitOperator(
     application_args=[
         "--date",
         "{{ ds }}",
-        # Читаем весь интервал этого прогона, а не хвост от текущих часов.
         "--interval-start-ms",
         "{{ data_interval_start.int_timestamp * 1000 }}",
         "--interval-end-ms",

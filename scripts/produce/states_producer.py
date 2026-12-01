@@ -1,12 +1,7 @@
 """
-Публикует снапшоты OpenSky в Kafka.
-
-Отдельный долгоживущий сервис, а не задача Airflow: продюсер не часть
-пайплайна, а источник для него. Смысл развязки в том, что снапшот попадает в
-топик сразу, и падение трансформации больше не означает потерю данных —
-у OpenSky нет исторического эндпоинта, переснять окно нечем.
-
-HTTP-часть переиспользуется из extract.opensky, своего клиента здесь нет.
+Публикует снапшоты OpenSky в Kafka, создано для развязки операций накопления
+и обработки данных. Снапшоты копятся весь день и Airflow в 00:00 UTC запускает
+DAG, что не влияет на накопление данных для следующего Dag Run.
 """
 
 import json
@@ -25,7 +20,11 @@ from extract.opensky import BBOX, fetch_snapshot, make_session
 
 
 def get_bbox() -> dict:
-    """Зона из окружения; BBOX модуля — запасной вариант."""
+    """Возвращает зону наблюдения из окружения или BBOX по умолчанию.
+
+    Returns:
+        dict: Границы области наблюдения в градусах.
+    """
     raw = os.getenv("OPENSKY_BBOX")
     return json.loads(raw) if raw else BBOX
 
@@ -42,7 +41,12 @@ running = True
 
 
 def stop(signum, frame):
-    """Даём Kafka дослать буфер, а не обрываем процесс на полуслове."""
+    """Запрашивает остановку цикла; после выхода main досылает буфер в Kafka.
+
+    Args:
+        signum (int): Номер полученного сигнала.
+        frame: Кадр выполнения в момент сигнала; не используется.
+    """
     global running
     running = False
     print("Получен сигнал остановки, завершаем после текущей итерации.")
@@ -50,11 +54,14 @@ def stop(signum, frame):
 
 def build_producer() -> Producer:
     """
-    Продюсер с гарантией at-least-once.
+    Создаёт клиент для отправки сообщений в Kafka.
 
     acks=all — лидер ждёт подтверждения от всех синхронных реплик.
     enable.idempotence — брокер отбрасывает повторы, возникшие при ретраях,
     поэтому ретраи не плодят дубликаты внутри сессии продюсера.
+
+    Returns:
+        Producer: Настроенный клиент Kafka.
     """
     return Producer(
         {
@@ -69,7 +76,12 @@ def build_producer() -> Producer:
 
 
 def delivery_report(error, message):
-    """Вызывается брокером на каждое сообщение; молчим, пока всё хорошо."""
+    """Выводит ошибку доставки сообщения, если она возникла.
+
+    Args:
+        error: Ошибка Kafka или None при успешной доставке.
+        message: Сообщение, для которого получен результат доставки.
+    """
     if error is not None:
         print(f"Сообщение не доставлено: {error}", file=sys.stderr)
 
@@ -78,10 +90,14 @@ def publish(producer: Producer, rows: list) -> int:
     """
     Кладёт снапшот в топик, по сообщению на борт.
 
-    Ключ — icao24: Kafka гарантирует порядок внутри партиции, поэтому все
-    точки одного борта приходят потребителю в том порядке, в каком сняты.
-    Ключ по snapshot_ts свалил бы весь срез в одну партицию, ключ null
-    потерял бы порядок.
+    Ключ icao24 направляет точки одного борта в одну партицию.
+
+    Args:
+        producer (Producer): Клиент Kafka.
+        rows (list): Данные бортов из одного снимка OpenSky.
+
+    Returns:
+        int: Число сообщений, переданных в буфер отправки, без подтверждения доставки.
     """
     published = 0
     for row in rows:
@@ -101,6 +117,10 @@ def publish(producer: Producer, rows: list) -> int:
 
 
 def main():
+    """Опрашивает OpenSky и отправляет новые снимки в Kafka до сигнала остановки.
+
+    Учитывает суточный бюджет запросов и пропускает повторные снимки.
+    """
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
 
@@ -136,7 +156,6 @@ def main():
         except requests.HTTPError as error:
             status = error.response.status_code if error.response is not None else None
             if status == 429:
-                # Сервер считает кредиты по-своему; доверяем ему, а не счётчику.
                 print("OpenSky вернул 429, ждём следующих суток.")
                 credits_used = DAILY_CREDITS
                 continue
@@ -144,14 +163,11 @@ def main():
             time.sleep(INTERVAL_SEC)
             continue
         except requests.RequestException as error:
-            # Сюда попадаем только когда ретраи сессии уже исчерпаны.
             print(f"Сетевая ошибка ({error}), запрос пропущен.", file=sys.stderr)
             time.sleep(INTERVAL_SEC)
             continue
 
-        # OpenSky может вернуть тот же срез повторно. Не отправляем его в Kafka:
-        # Kafka не знает, что snapshot_ts находится внутри JSON, поэтому её
-        # idempotence не может сама удалить такой логический дубль.
+
         if last_snapshot_ts is not None and snapshot_ts <= last_snapshot_ts:
             print(f"Повторный снапшот {snapshot_ts} пропущен.")
             time.sleep(INTERVAL_SEC)

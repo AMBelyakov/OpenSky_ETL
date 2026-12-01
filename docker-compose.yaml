@@ -19,8 +19,6 @@ x-airflow-common: &airflow-common
     AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: 5
     AIRFLOW__CORE__DAGBAG_IMPORT_TIMEOUT: 180
     AIRFLOW__CELERY__WORKER_CONCURRENCY: 4
-    # Та же зона, что у продюсера: справочник станций обязан описывать
-    # тот же кусок неба, что и борта.
     OPENSKY_BBOX: ${OPENSKY_BBOX}
   volumes:
     - flight_data:/opt/synthetic_data
@@ -159,11 +157,6 @@ services:
 
           airflow variables set Artemw9_TELEGRAM_CHAT_ID "${TELEGRAM_CHAT_ID}"
 
-          # Зона наблюдения. Подобрана замером плотности бортов, а не картой:
-          # покрытие OpenSky держится на волонтёрских приёмниках и распределено
-          # неравномерно. Замер 2026-08-09 — Москва (24 кв.°): 8 бортов, её же
-          # расширение до 60 кв.°: те же 8; эта зона (21 кв.°): ~258 бортов.
-          # Площадь <= 25 кв.° держит тариф в 1 кредит за запрос.
 
           echo "Airflow init завершён."
 
@@ -258,8 +251,8 @@ services:
       - artemw9_net
 
 
-  # Брокер в режиме KRaft: ZooKeeper убран из Kafka начиная с 4.0, отдельный
-  # координатор больше не нужен. Одна нода совмещает роли broker и controller.
+  # Один контейнер хранит сообщения (broker) и управляет Kafka (controller).
+  # Для управления используем встроенный KRaft, отдельный ZooKeeper не нужен.
   kafka:
     image: apache/kafka:3.9.0
     container_name: artemw9-kafka
@@ -273,13 +266,12 @@ services:
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@artemw9-kafka:9093
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_LOG_DIRS: /var/lib/kafka/data
-      # Реплицировать некуда: нода одна.
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      # Топики заводятся явно в kafka-init: автосоздание молча плодит топики
-      # с дефолтным числом партиций при опечатке в имени.
+      # Топик создаём в kafka-init. Автосоздание отключено, чтобы опечатка
+      # в имени не создала лишний топик.
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       KAFKA_HEAP_OPTS: -Xmx512m -Xms512m
     ports:
@@ -301,9 +293,9 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
-    # Партиций три, ключ — icao24: точки одного борта попадают в одну
-    # партицию, а Kafka держит порядок внутри партиции. Ретеншн семь суток —
-    # окно, в котором можно переиграть обработку.
+    # Топик делим на три партиции. По коду борта icao24 выбирается партиция:
+    # точки одного борта записываются в неё в порядке отправки.
+    # Данные храним семь дней, чтобы можно было повторить обработку.
     entrypoint: >
       /bin/sh -c "
       set -e;
@@ -320,9 +312,7 @@ services:
     networks:
       - artemw9_net
 
-  # Веб-интерфейс к брокеру: сам порт 9092 говорит бинарным протоколом Kafka
-  # и в браузере не открывается. Нужен только для наблюдения, пайплайн от него
-  # не зависит.
+
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
     container_name: artemw9-kafka-ui
@@ -333,7 +323,6 @@ services:
       KAFKA_CLUSTERS_0_NAME: artemw9
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: artemw9-kafka:9092
       DYNAMIC_CONFIG_ENABLED: "true"
-      # Интерфейс демонстрационный, наружу не смотрит — вход без пароля.
       AUTH_TYPE: DISABLED
     ports:
       - "8090:8080"
