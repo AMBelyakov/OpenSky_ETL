@@ -1,6 +1,3 @@
-#!/usr/bin/env python
-# coding: utf-8
-
 import argparse
 import os
 
@@ -24,17 +21,13 @@ jar_files = [
     f"{JARS_DIR}/clickhouse-jdbc-0.9.7-all.jar",
     f"{JARS_DIR}/hadoop-aws-3.3.4.jar",
     f"{JARS_DIR}/aws-java-sdk-bundle-1.12.262.jar",
-    # Коннектор Kafka и его транзитивные зависимости. Версии обязаны
-    # совпадать со Spark 3.5.4 на Scala 2.12, иначе падает на NoSuchMethod.
     f"{JARS_DIR}/spark-sql-kafka-0-10_2.12-3.5.4.jar",
     f"{JARS_DIR}/spark-token-provider-kafka-0-10_2.12-3.5.4.jar",
     f"{JARS_DIR}/kafka-clients-3.4.1.jar",
     f"{JARS_DIR}/commons-pool2-2.11.1.jar",
 ]
 
-# Схема сообщения топика. Объявлена явно, а не выведена: Kafka отдаёт байты,
-# и схема-на-чтение здесь играет роль контракта с продюсером. Разойдётся
-# формат — узнаем на входе, а не по пустым колонкам в витрине.
+# Схема сообщения топика. 
 STATE_SCHEMA = StructType(
     [
         StructField("snapshot_ts", LongType()),
@@ -58,7 +51,7 @@ STATE_SCHEMA = StructType(
     ]
 )
 
-# --- Константы WGS-84 и стандартной атмосферы (ISA) ---
+#  Константы WGS-84 и стандартной атмосферы (ISA) 
 WGS84_A = 6378137.0  # большая полуось эллипсоида, м
 WGS84_E2 = 0.0066943799901413165  # квадрат первого эксцентриситета, f * (2 - f)
 
@@ -69,8 +62,8 @@ GAMMA_R = 1.4 * 287.05  # показатель адиабаты * удельна
 
 TROPOPAUSE_M = 11000.0
 
-# Порог вертикальной скорости, отделяющий набор/снижение от горизонтального
-# полёта: ADS-B шумит на пару м/с даже на эшелоне.
+# Вертикальная скорость в пределах ±2.5 м/с считается горизонтальным полётом.
+# Выше порога — набор высоты, ниже отрицательного порога — снижение.
 VERTICAL_RATE_THRESHOLD = 2.5
 
 parser = argparse.ArgumentParser()
@@ -102,15 +95,9 @@ spark = (
 
 stations = spark.read.parquet(f"{path_gen}/stations.parquet")
 
-# --- Чтение снапшотов из Kafka ---
 
-# Батчевое чтение с явной границей, а не стриминг: SCD2-слияние и размерная
-# модель работают над снимком состояния, натягивать на них поток неудобно.
-# Обе границы закреплены за прогоном Airflow. Повтор в другой день
-# прочитает тот же суточный интервал, а не данные от часов машины.
-# С endingOffsets=latest Spark разрешал бы верхнюю границу заново на каждое
-# действие, и пока идёт трансформация, продюсер дописывал бы новые снапшоты:
-# Source DQ проверял бы один набор, а в витрину уезжал бы другой.
+# Читаем накопленные данные за день, который обрабатывает этот прогон Airflow.
+# При повторном запуске читаем тот же день, независимо от текущей даты.
 kafka_raw = (
     spark.read.format("kafka")
     .option("kafka.bootstrap.servers", args.kafka_bootstrap)
@@ -140,7 +127,7 @@ print(
 )
 
 
-# --- БЛОК 1: SOURCE DQ (входной контроль сырых данных, fail fast) ---
+# SOURCE DQ (входной контроль сырых данных) 
 print("Запуск Source DQ проверок...")
 
 if states.filter(F.col("icao24").isNull()).count() > 0:
@@ -163,8 +150,6 @@ if stations.filter(F.col("station_id").isNull()).count() > 0:
 
 print("Source DQ: сырые данные валидны.")
 
-
-# --- Очистка и обогащение точек ---
 
 # ADS-B отдаёт часть полей как null (борт вне зоны приёма, старый транспондер).
 # Точка без координат или скорости бесполезна для витрины.
@@ -230,7 +215,7 @@ points = (
 )
 
 
-# --- Справочник станций: типы и ECEF для поиска ближайшей ---
+# Справочник станций: типы и ECEF для поиска ближайшей 
 
 station_lat_rad = F.radians(F.col("lat"))
 station_lon_rad = F.radians(F.col("lon"))
@@ -266,10 +251,11 @@ station_df.cache()
 print(f"Станций в справочнике: {station_df.count()}")
 
 
-# --- Ближайшая станция к каждой точке ---
+# Ближайшая станция к каждой точке 
 
-# Станций несколько десятков, поэтому broadcast-джойн каждой точки со всеми
-# станциями дешевле любой пространственной индексации.
+# Аэропортов немного: считаем расстояние от каждой точки до каждого аэропорта
+# и выбираем ближайший. Broadcast передаёт каждому executor копию справочника
+# аэропортов в память, чтобы он обрабатывал свою часть точек с этой копией.
 nearest = (
     points.crossJoin(F.broadcast(station_df))
     .withColumn(
@@ -293,7 +279,7 @@ nearest = (
 )
 
 
-# --- Витрина: OBT по точкам ---
+# Витрина: OBT по точкам
 
 flight_points = nearest.select(
     "icao24",
@@ -328,7 +314,7 @@ points_count = flight_points.count()
 print(f"Точек в витрине: {points_count}")
 
 
-# --- БЛОК 2: TARGET DQ (проверка после трансформаций) ---
+# TARGET DQ (проверка после трансформаций)
 print("Запуск Target DQ проверок...")
 
 # Поиск ближайшей станции не должен ни размножить точки, ни потерять их.
@@ -346,7 +332,7 @@ if flight_points.filter(F.col("station_id").isNull()).count() > 0:
 print("Target DQ: трансформации прошли успешно, число строк сохранено.")
 
 
-# --- Агрегаты ---
+# Агрегаты 
 
 flights_agg = (
     flight_points.groupBy("icao24", "callsign", "origin_country")
@@ -362,7 +348,7 @@ flights_agg = (
         F.avg("r_to_station").alias("avg_r_to_station"),
     )
     .withColumn("tracked_sec", F.col("last_seen") - F.col("first_seen"))
-    # Оценка пройденного пути: средняя путевая скорость на время наблюдения.
+
     .withColumn(
         "distance_km",
         F.round(F.col("avg_velocity") * F.col("tracked_sec") / 1000, 1),
@@ -409,41 +395,7 @@ time_agg = (
 time_agg.cache().count()
 
 
-# --- Разведочные метрики в лог ---
-
-print("Топ бортов по максимальной высоте:")
-(
-    flights_agg.select(
-        "icao24", "callsign", "origin_country", "max_height", "max_mach", "tracked_sec"
-    )
-    .sort(F.desc("max_height"))
-    .show(10, truncate=False)
-)
-
-print("Распределение фаз полёта:")
-(
-    flight_points.groupBy("flight_phase")
-    .agg(F.count("*").alias("points"))
-    .withColumn(
-        "pct",
-        F.round(F.col("points") / F.sum("points").over(Window.partitionBy()) * 100, 1),
-    )
-    .sort(F.desc("points"))
-    .show(truncate=False)
-)
-
-print("Общая статистика прогона:")
-(
-    flights_agg.select(
-        F.count("icao24").alias("total_flights"),
-        F.sum("total_points").alias("total_points"),
-        F.round(F.avg("max_mach"), 3).alias("avg_max_mach"),
-        F.round(F.max("max_height"), 1).alias("global_max_height_m"),
-    ).show(truncate=False)
-)
-
-
-# --- Запись результатов ---
+# Запись результатов 
 
 pg_host = "artemw9-postgres"
 pg_port = "5432"
@@ -459,6 +411,7 @@ ch_password = os.environ.get("CLICKHOUSE_PASSWORD")
 
 
 def write_to_pg_staging(df, table_name):
+    """Перезаписывает таблицу stg_{table_name} в Postgres."""
     (
         df.write.format("jdbc")
         .option("url", f"jdbc:postgresql://{pg_host}:{pg_port}/{pg_db}")
@@ -472,6 +425,7 @@ def write_to_pg_staging(df, table_name):
 
 
 def execute_pg_sql(sql_query):
+    """Выполняет SQL в Postgres и фиксирует изменения."""
     conn = psycopg2.connect(
         host=pg_host, port=pg_port, dbname=pg_db, user=pg_user, password=pg_password
     )
@@ -483,6 +437,7 @@ def execute_pg_sql(sql_query):
 
 
 def save_to_clickhouse(df, table_name):
+    """Добавляет строки в таблицу ClickHouse."""
     (
         df.write.format("jdbc")
         .option("url", f"jdbc:clickhouse://{ch_host}:{ch_port}/{ch_db}")
