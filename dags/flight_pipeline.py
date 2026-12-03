@@ -5,7 +5,6 @@ from datetime import timedelta
 
 import pandas as pd
 from airflow import DAG
-from airflow.models import Variable
 from airflow.operators.python import PythonOperator
 from airflow.providers.amazon.aws.hooks.s3 import S3Hook
 from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
@@ -14,7 +13,7 @@ from airflow.utils.dates import days_ago
 
 sys.path.append("/opt/airflow/scripts")
 
-from extract.opensky import BBOX, poll_states
+from extract.opensky import BBOX
 from extract.stations import generate_stations
 
 DATA_DIR = "/opt/synthetic_data/"
@@ -40,42 +39,34 @@ dag = DAG(
 
 def get_bbox():
     """
-    Зона наблюдения из Variable, с падением на дефолт из opensky.py.
+    Возвращает зону наблюдения из окружения или BBOX по умолчанию.
 
-    Вынесена в Variable, потому что плотность бортов у OpenSky определяется
-    покрытием волонтёрских приёмников и меняется от региона к региону на
-    порядки.
+    Returns:
+        dict: Границы области наблюдения в градусах.
     """
-    raw = Variable.get("OPENSKY_BBOX", default_var=None)
+    raw = os.environ.get("OPENSKY_BBOX")
     return json.loads(raw) if raw else BBOX
 
 
 def extract_stations():
     """
-    Станции фильтруем той же зоной, что и борта.
+    Скачивает справочник аэропортов в зоне наблюдения и сохраняет stations.csv.
+
+    Returns:
+        pd.DataFrame: Отфильтрованный справочник аэропортов.
     """
     return generate_stations(output_dir=DATA_DIR, bbox=get_bbox())
 
 
-def extract_states():
-    """
-    Собирает треки бортов серией снапшотов OpenSky.
-    """
-    window_sec = int(Variable.get("OPENSKY_WINDOW_SEC", default_var=1800))
-    interval_sec = int(Variable.get("OPENSKY_INTERVAL_SEC", default_var=20))
-
-    return poll_states(
-        output_dir=DATA_DIR,
-        bbox=get_bbox(),
-        window_sec=window_sec,
-        interval_sec=interval_sec,
-    )
-
-
 def convert_to_parquet(**context):
+    """Переводит stations.csv в Parquet для даты прогона.
+
+    Args:
+        **context: Контекст Airflow; ds — дата прогона для пути к файлам.
+    """
     ds = context["ds"]
 
-    files = ["states", "stations"]
+    files = ["stations"]
     output_dir = os.path.join(DATA_DIR, f"parquet/date={ds}/")
     os.makedirs(output_dir, exist_ok=True)
 
@@ -88,6 +79,11 @@ def convert_to_parquet(**context):
 
 
 def upload_to_s3(**context):
+    """Загружает готовые Parquet-файлы точек полёта в MinIO.
+
+    Args:
+        **context: Контекст Airflow; ds — дата прогона для путей и ключей S3.
+    """
     ds = context["ds"]
     local_parquet_dir = os.path.join(DATA_DIR, f"curated/date={ds}/flight_points")
     s3_prefix = f"flight_points/date={ds}"
@@ -102,7 +98,7 @@ def upload_to_s3(**context):
     files_uploaded = 0
     for root, _, files in os.walk(local_parquet_dir):
         for file_name in files:
-            # Служебные файлы Spark (_SUCCESS, контрольные суммы) в S3 не нужны.
+
             if file_name.startswith("_") or file_name.endswith(".crc"):
                 continue
 
@@ -136,13 +132,6 @@ stations_task = PythonOperator(
     dag=dag,
 )
 
-states_task = PythonOperator(
-    task_id="extract_states",
-    python_callable=extract_states,
-    execution_timeout=timedelta(minutes=60),
-    dag=dag,
-)
-
 convert_task = PythonOperator(
     task_id="convert_to_parquet",
     python_callable=convert_to_parquet,
@@ -158,8 +147,25 @@ transform_task = SparkSubmitOperator(
         "spark.executor.memory": "2g",
         "spark.driver.memory": "1g",
     },
-    jars="/opt/spark/jars/postgresql-42.7.5.jar,/opt/spark/jars/clickhouse-jdbc-0.9.7-all.jar",
-    application_args=["--date", "{{ ds }}"],
+    jars=",".join(
+        f"/opt/spark/jars/{name}"
+        for name in (
+            "postgresql-42.7.5.jar",
+            "clickhouse-jdbc-0.9.7-all.jar",
+            "spark-sql-kafka-0-10_2.12-3.5.4.jar",
+            "spark-token-provider-kafka-0-10_2.12-3.5.4.jar",
+            "kafka-clients-3.4.1.jar",
+            "commons-pool2-2.11.1.jar",
+        )
+    ),
+    application_args=[
+        "--date",
+        "{{ ds }}",
+        "--interval-start-ms",
+        "{{ data_interval_start.int_timestamp * 1000 }}",
+        "--interval-end-ms",
+        "{{ data_interval_end.int_timestamp * 1000 }}",
+    ],
     dag=dag,
 )
 
@@ -196,7 +202,7 @@ send_failure_telegram = TelegramOperator(
 )
 
 (
-    [stations_task, states_task]
+    stations_task
     >> convert_task
     >> transform_task
     >> s3_upload_task

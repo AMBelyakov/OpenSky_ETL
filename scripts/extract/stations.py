@@ -19,29 +19,20 @@ def generate_stations(
     output_dir: str = "/opt/synthetic_data/", bbox: dict = None
 ) -> pd.DataFrame:
     """
-    Собирает справочник наземных станций из открытого датасета OurAirports.
-
-    Скачивает airports.csv, оставляет крупные и средние аэропорты внутри bbox
-    и приводит их к схеме измерения dim_station. Высота в источнике хранится
-    в футах, в витрине — в метрах.
+    Скачивает крупные и средние аэропорты в bbox и сохраняет stations.csv.
+    Высоту переводит из футов в метры.
 
     Args:
-        output_dir : str Директория, куда будет сохранён stations.csv.
-        bbox : dict Границы зоны, по умолчанию BBOX из opensky. Должны совпадать
-            с зоной опроса бортов, иначе ближайшей окажется станция за
-            пределами области наблюдения.
+        output_dir (str): Папка для stations.csv.
+        bbox (dict): Границы области в градусах; при None используется BBOX.
 
     Returns:
-        pd.DataFrame Справочник со столбцами:
-        - station_id (str): код станции (ICAO ident, например UUEE)
-        - name (str): название аэропорта
-        - station_type (str): large_airport / medium_airport
-        - lat, lon (float): координаты WGS-84, градусы
-        - h (float): высота над уровнем моря, метры
+        pd.DataFrame: Справочник с полями station_id, name, station_type,
+            lat, lon (градусы) и h (метры).
 
     Raises:
-        RuntimeError Если внутри BBOX не нашлось ни одной станции.
-        requests.RequestException Если скачать датасет не удалось и после ретраев.
+        RuntimeError: В области не найдено крупных или средних аэропортов.
+        requests.RequestException: Не удалось скачать справочник.
     """
     if bbox is None:
         bbox = BBOX

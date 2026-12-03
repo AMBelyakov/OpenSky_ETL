@@ -19,6 +19,7 @@ x-airflow-common: &airflow-common
     AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: 5
     AIRFLOW__CORE__DAGBAG_IMPORT_TIMEOUT: 180
     AIRFLOW__CELERY__WORKER_CONCURRENCY: 4
+    OPENSKY_BBOX: ${OPENSKY_BBOX}
   volumes:
     - flight_data:/opt/synthetic_data
     - ./dags:/opt/airflow/dags
@@ -156,18 +157,6 @@ services:
 
           airflow variables set Artemw9_TELEGRAM_CHAT_ID "${TELEGRAM_CHAT_ID}"
 
-          # Зона наблюдения. Подобрана замером плотности бортов, а не картой:
-          # покрытие OpenSky держится на волонтёрских приёмниках и распределено
-          # неравномерно. Замер 2026-08-09 — Москва (24 кв.°): 8 бортов, её же
-          # расширение до 60 кв.°: те же 8; эта зона (21 кв.°): ~258 бортов.
-          # Площадь <= 25 кв.° держит тариф в 1 кредит за запрос.
-          airflow variables set OPENSKY_BBOX '{"lamin": 50.0, "lomin": 4.0, "lamax": 53.0, "lomax": 11.0}'
-
-          # Окно подобрано под время пересечения зоны: борт на крейсере проходит
-          # её примерно за полчаса, так что 1800 с ловят трек целиком, а не
-          # фрагмент. 1800/20 = 90 запросов, то есть 90 кредитов из 400 в сутки.
-          airflow variables set OPENSKY_WINDOW_SEC "1800"
-          airflow variables set OPENSKY_INTERVAL_SEC "20"
 
           echo "Airflow init завершён."
 
@@ -262,11 +251,110 @@ services:
       - artemw9_net
 
 
+  # Один контейнер хранит сообщения (broker) и управляет Kafka (controller).
+  # Для управления используем встроенный KRaft, отдельный ZooKeeper не нужен.
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: artemw9-kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://artemw9-kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@artemw9-kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Топик создаём в kafka-init. Автосоздание отключено, чтобы опечатка
+      # в имени не создала лишний топик.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_HEAP_OPTS: -Xmx512m -Xms512m
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+    networks:
+      - artemw9_net
+
+  kafka-init:
+    image: apache/kafka:3.9.0
+    container_name: artemw9-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    # Топик делим на три партиции. По коду борта icao24 выбирается партиция:
+    # точки одного борта записываются в неё в порядке отправки.
+    # Данные храним семь дней, чтобы можно было повторить обработку.
+    entrypoint: >
+      /bin/sh -c "
+      set -e;
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server artemw9-kafka:9092
+      --create --if-not-exists --topic flight.states.raw
+      --partitions 3 --replication-factor 1
+      --config retention.ms=604800000;
+      /opt/kafka/bin/kafka-configs.sh --bootstrap-server artemw9-kafka:9092
+      --entity-type topics --entity-name flight.states.raw
+      --alter --add-config retention.ms=604800000;
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server artemw9-kafka:9092 --describe --topic flight.states.raw;
+      exit 0;
+      "
+    networks:
+      - artemw9_net
+
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: artemw9-kafka-ui
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: artemw9
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: artemw9-kafka:9092
+      DYNAMIC_CONFIG_ENABLED: "true"
+      AUTH_TYPE: DISABLED
+    ports:
+      - "8090:8080"
+    networks:
+      - artemw9_net
+
+  states-producer:
+    build:
+      context: ./producer_dockerfile
+    container_name: artemw9-states-producer
+    restart: unless-stopped
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP: artemw9-kafka:9092
+      KAFKA_TOPIC: flight.states.raw
+      OPENSKY_BBOX: ${OPENSKY_BBOX}
+      PRODUCER_INTERVAL_SEC: ${PRODUCER_INTERVAL_SEC:-216}
+      OPENSKY_DAILY_CREDITS: ${OPENSKY_DAILY_CREDITS:-400}
+    volumes:
+      - ./scripts:/opt/scripts
+    networks:
+      - artemw9_net
+
+
 volumes:
   flight_data:
   postgres_data:
   clickhouse_data:
   minio_data:
+  kafka_data:
 
 
 networks:
